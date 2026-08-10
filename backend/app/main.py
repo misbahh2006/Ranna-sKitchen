@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routes import project_routes
+from app.routes import project_routes, rider_routes
 
 app = FastAPI(title="Ranna's Kitchen API", version="1.0")
 
@@ -23,3 +23,4 @@ def root():
 
 # Include project routes
 app.include_router(project_routes.router)
+app.include_router(rider_routes.router)
