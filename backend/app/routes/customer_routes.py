@@ -4,47 +4,34 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Customer , CustomerAddress, DeliveryArea
 from app.schemas import (
-    CustomerCreate,
     CustomerUpdate,
     CustomerResponse, CustomerAddressResponse, CustomerAddressCreate, CustomerAddressUpdate
 )
-from app.utils import get_current_customer, hash_password
+from app.utils import get_current_customer
 
 
 router = APIRouter(prefix="/api/customers",tags=["customers"])
 
 
-@router.post("/", response_model=CustomerResponse)
-def create_customer(
-    customer: CustomerCreate,
-    db: Session = Depends(get_db),
-   
-):
-    # Check duplicate email or phone
-    existing_customer = db.query(Customer).filter(
-        (Customer.email == customer.email) |
-        (Customer.phone_number == customer.phone_number)
+def validate_area(db: Session, area_id: int | None):
+    if area_id is None:
+        return
+
+    area = db.query(DeliveryArea).filter(
+        DeliveryArea.id == area_id
     ).first()
 
-    if existing_customer:
+    if not area:
         raise HTTPException(
-            status_code=400,
-            detail="Email or phone number already registered"
+            status_code=404,
+            detail="Delivery area not found"
         )
 
-    new_customer = Customer(
-        name=customer.name,
-        email=customer.email,
-        phone_number=customer.phone_number,
-        other_phone_number=customer.other_phone_number,
-        password_hash=hash_password(customer.password)
-    )
-
-    db.add(new_customer)
-    db.commit()
-    db.refresh(new_customer)
-
-    return new_customer
+    if not area.serviceable:
+        raise HTTPException(
+            status_code=400,
+            detail="We will soon start delivery in your area"
+        )
 
 
 @router.get("/me", response_model=CustomerResponse)
@@ -114,22 +101,7 @@ def create_customer_address(
     customer: Customer = Depends(get_current_customer),
     db: Session = Depends(get_db)
 ):
-    if address_data.area_id is not None:
-        area = db.query(DeliveryArea).filter(
-            DeliveryArea.id == address_data.area_id
-        ).first()
-
-        if not area:
-            raise HTTPException(
-                status_code=404,
-                detail="Delivery area not found"
-            )
-
-        if not area.serviceable:
-            raise HTTPException(
-                status_code=400,
-                detail="We will soon start delivery in your area"
-            )
+    validate_area(db, address_data.area_id)
 
     if address_data.default_address:
         db.query(CustomerAddress).filter(
@@ -183,6 +155,8 @@ def update_customer_address(
         )
 
     update_data = address_update.model_dump(exclude_unset=True)
+
+    validate_area(db, update_data.get("area_id"))
 
     if update_data.get("default_address") is True:
         db.query(CustomerAddress).filter(

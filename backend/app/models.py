@@ -1,12 +1,8 @@
-import os
-
 from sqlalchemy import Column, Integer, String, Text, DateTime , Float, ForeignKey, Boolean
 from datetime import datetime
 from app.database import Base
 from sqlalchemy.orm import relationship
-from dotenv import load_dotenv
-
-load_dotenv()
+from app.constants import AUTH_PROVIDER_LOCAL
 
 class Project(Base):
     __tablename__ = "projects"
@@ -29,7 +25,7 @@ class Customer(Base):
 
     password_hash = Column(String(255), nullable=False)
 
-    auth_provider = Column(String(50), default=os.getenv("AUTH_PROVIDER_LOCAL"), nullable=False)
+    auth_provider = Column(String(50), default=AUTH_PROVIDER_LOCAL, nullable=False)
 
     provider_id = Column(String(255), nullable=True)
 

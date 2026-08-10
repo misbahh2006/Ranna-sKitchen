@@ -1,4 +1,4 @@
-from pydantic import BaseModel , ConfigDict
+from pydantic import BaseModel , ConfigDict, Field
 from datetime import datetime
 
 class ProjectBase(BaseModel):
@@ -23,7 +23,7 @@ class ProjectResponse(ProjectBase):
 class RegisterRequest(BaseModel):
     name: str
     email: str
-    password: str
+    password: str = Field(min_length=6)
     phone_number: str
     other_phone_number: str | None = None  
 
@@ -50,13 +50,6 @@ class CustomerBase(BaseModel):
     cod_eligibility: str = "Yes"
     trust_score: int = 0
     account_status: str = "Active"
-
-class CustomerCreate(CustomerBase):
-    name: str
-    email: str
-    phone_number: str
-    other_phone_number: str | None = None
-    password: str
 
 class CustomerResponse(CustomerBase):
     id: int

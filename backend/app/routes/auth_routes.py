@@ -1,5 +1,3 @@
-import os
-
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPBearer
 from sqlalchemy.orm import Session
@@ -12,10 +10,8 @@ from app.schemas import (
     LoginRequest,   
 
 )
+from app.constants import AUTH_PROVIDER_LOCAL
 from app.utils import create_access_token, hash_password, verify_password
-from dotenv import load_dotenv
-
-load_dotenv()
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 security = HTTPBearer()
@@ -46,7 +42,7 @@ def register_customer(
         phone_number=register_request.phone_number,
         other_phone_number=register_request.other_phone_number,
         password_hash=hash_password(register_request.password),
-        auth_provider=os.getenv("AUTH_PROVIDER_LOCAL")
+        auth_provider=AUTH_PROVIDER_LOCAL
     )
 
     db.add(new_customer)
@@ -80,6 +76,5 @@ def login_customer(
     token_data = create_access_token(user_id=customer.id)
 
     return TokenResponse(**token_data)
-
 
 
