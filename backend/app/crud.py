@@ -1,9 +1,10 @@
 from sqlalchemy.orm import Session
-from app import models, schemas
+from app.model import Project
+from app.schemas import ProjectCreate
 
 
-def create_project(db: Session, project: schemas.ProjectCreate):
-    db_project = models.Project(**project.dict())
+def create_project(db: Session, project: ProjectCreate):
+    db_project = Project(**project.model_dump())
     db.add(db_project)
     db.commit()
     db.refresh(db_project)
@@ -11,4 +12,4 @@ def create_project(db: Session, project: schemas.ProjectCreate):
 
 
 def get_projects(db: Session):
-    return db.query(models.Project).all()
+    return db.query(Project).all()
