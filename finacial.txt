@@ -1,0 +1,375 @@
+financial.py
+
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+import models
+from database import get_db
+from dependencies_tenant import get_current_user_with_tenant
+from datetime import datetime, timedelta
+from services.ledger_service import (
+    compute_date_range, ledger_query, build_ledger_query, ledger_base_query, fetch_items, normalize_ledger_row,
+    build_company_lookup,
+    gst_summary_query, revenue_trend_query, payment_breakdown_query,
+)
+from services.ledger_projection import to_json_view, csv_from_query
+
+router = APIRouter(prefix="/financials", tags=["Financials"])
+
+def _get_tenant(current: dict) -> int:
+    return current.get("tenant_id", 0)
+
+def _parse_ym(year_month: str) -> tuple:
+    parts = year_month.split("-")
+    if len(parts) != 2:
+        raise HTTPException(status_code=400, detail="Invalid year_month format. Use YYYY-MM")
+    try:
+        year = int(parts[0])
+        month = int(parts[1])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="year_month must contain integers")
+    try:
+        return compute_date_range(year, month)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@router.get("/ledger")
+def get_ledger(
+    year_month: str = Query(default=None, description="YYYY-MM format, defaults to current month"),
+    limit: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant),
+):
+    from auth_guards import enforce_not_kitchen
+    enforce_not_kitchen(current)
+    tenant_id = _get_tenant(current)
+    if not year_month:
+        from datetime import datetime as dt
+        now = dt.now()
+        year_month = f"{now.year}-{now.month:02d}"
+    start, end = _parse_ym(year_month)
+    rows, total = ledger_query(db, tenant_id, start, end, limit, offset)
+    bill_ids = [r.id for r in rows]
+    item_map = fetch_items(db, bill_ids)
+    company_lookup = build_company_lookup(db, bill_ids, tenant_id)
+    entries = []
+    for row in rows:
+        item_names = item_map.get(row.id, "")
+        normalized = normalize_ledger_row(row, item_names, company_lookup)
+        entries.append(to_json_view(normalized))
+    return {
+        "entries": entries,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+@router.get("/ledger/csv")
+def get_ledger_csv(
+    year_month: str = Query(default=None, description="YYYY-MM format, defaults to current month"),
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant),
+):
+    from auth_guards import enforce_not_kitchen
+    enforce_not_kitchen(current)
+    tenant_id = _get_tenant(current)
+    if not year_month:
+        from datetime import datetime as dt
+        now = dt.now()
+        year_month = f"{now.year}-{now.month:02d}"
+    start, end = _parse_ym(year_month)
+    base = ledger_base_query(db, tenant_id, start, end)
+    base = base.order_by(models.Bill.created_at.desc(), models.Bill.id.desc())
+
+    subq = base.subquery()
+    bill_ids = [r[0] for r in db.query(subq.c.id).all()]
+    item_map = fetch_items(db, bill_ids)
+    company_lookup = build_company_lookup(db, bill_ids, tenant_id)
+
+    filename = f"financial_ledger_{year_month}.csv"
+    return StreamingResponse(
+        csv_from_query(db, base, item_map, company_lookup),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+MONTH_NAMES = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+@router.get("/gst-summary")
+def get_gst_summary(
+    group_by: str = Query(default="monthly", pattern="^(monthly|quarterly)$"),
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant),
+):
+    from auth_guards import enforce_not_kitchen
+    enforce_not_kitchen(current)
+    tenant_id = _get_tenant(current)
+    rows = gst_summary_query(db, tenant_id, group_by)
+    result = []
+    for r in rows:
+        if group_by == "quarterly":
+            label = f"Q{r.quarter} {r.year}"
+            key = f"{r.year}-Q{r.quarter}"
+        else:
+            label = f"{MONTH_NAMES[r.month - 1]} {r.year}"
+            key = f"{r.year}-{r.month:02d}"
+        result.append({
+            "period": key,
+            "label": label,
+            "sgst": round(float(r.sgst_total), 2),
+            "cgst": round(float(r.cgst_total), 2),
+            "total_gst": round(float(r.gst_total), 2),
+            "bill_count": r.bill_count,
+        })
+    return result
+
+@router.get("/revenue-trend")
+def get_revenue_trend(
+    days: int = Query(default=30, ge=1, le=365),
+    group_by: str = Query(default="daily", pattern="^(daily|monthly)$"),
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant),
+):
+    from auth_guards import enforce_not_kitchen
+    enforce_not_kitchen(current)
+    tenant_id = _get_tenant(current)
+    now = datetime.now()
+    end = datetime(now.year, now.month, now.day) + timedelta(days=1)
+    start = end - timedelta(days=days)
+    rows = revenue_trend_query(db, tenant_id, start, end, group_by)
+    return [
+        {
+            "period": r.period,
+            "revenue": round(float(r.revenue), 2),
+            "bill_count": r.bill_count,
+        }
+        for r in rows
+    ]
+
+@router.get("/payment-breakdown")
+def get_payment_breakdown(
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant),
+):
+    from auth_guards import enforce_not_kitchen
+    enforce_not_kitchen(current)
+    tenant_id = _get_tenant(current)
+    return payment_breakdown_query(db, tenant_id)
+
+
+# ──────────────────────────────────────────────
+# Outflows — unified expense / capital / staff meal view
+# ──────────────────────────────────────────────
+
+def _current_month_range():
+    now = datetime.now()
+    start = datetime(now.year, now.month, 1)
+    if now.month == 12:
+        end = datetime(now.year + 1, 1, 1)
+    else:
+        end = datetime(now.year, now.month + 1, 1)
+    return start, end
+
+
+@router.get("/outflows")
+def get_outflows(
+    year_month: str = Query(default=None, description="YYYY-MM format, defaults to current month"),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant),
+):
+    from auth_guards import enforce_admin_or_owner
+    enforce_admin_or_owner(current)
+
+    tenant_id = current["tenant_id"]
+    if not year_month:
+        now = datetime.now()
+        year_month = f"{now.year}-{now.month:02d}"
+
+    try:
+        start, end = _parse_ym(year_month)
+    except HTTPException:
+        start, end = _current_month_range()
+
+    # Run 3 separate queries and combine in Python (avoids MySQL UNION type issues)
+    all_rows = []
+
+    # ── 1. Petty Cash Expenses ──
+    for row in db.query(
+        models.CashTransaction.created_at,
+        models.CashTransaction.reason,
+        models.CashTransaction.amount,
+        models.User.name,
+        models.CashTransaction.type,
+    ).join(
+        models.User, models.User.id == models.CashTransaction.created_by
+    ).filter(
+        models.CashTransaction.tenant_id == tenant_id,
+        models.CashTransaction.direction == models.CashTransactionDirection.OUT,
+        models.CashTransaction.created_at >= start,
+        models.CashTransaction.created_at < end,
+    ).order_by(models.CashTransaction.created_at.desc()):
+        all_rows.append({
+            "date": row.created_at,
+            "source": "EXPENSE",
+            "description": row.reason or "",
+            "amount": float(row.amount or 0),
+            "created_by": row.name or "",
+            "category": row.type.value if hasattr(row.type, 'value') else str(row.type),
+        })
+
+    # ── 2. Admin Capital Injections ──
+    for row in db.query(
+        models.CashTransaction.created_at,
+        models.CashTransaction.amount,
+        models.User.name,
+    ).join(
+        models.User, models.User.id == models.CashTransaction.created_by
+    ).filter(
+        models.CashTransaction.tenant_id == tenant_id,
+        models.CashTransaction.type == models.CashTransactionType.ADD_CASH,
+        models.CashTransaction.created_at >= start,
+        models.CashTransaction.created_at < end,
+    ).order_by(models.CashTransaction.created_at.desc()):
+        all_rows.append({
+            "date": row.created_at,
+            "source": "CAPITAL",
+            "description": "Admin capital injection",
+            "amount": float(row.amount or 0),
+            "created_by": row.name or "",
+            "category": "ADD_CASH",
+        })
+
+    # ── 3. Staff Meals ──
+    for row in db.query(
+        models.GuestOrder.created_at,
+        models.GuestOrder.staff_name,
+        models.User.name,
+    ).join(
+        models.User, models.User.id == models.GuestOrder.ordered_by_id, isouter=True
+    ).filter(
+        models.GuestOrder.tenant_id == tenant_id,
+        models.GuestOrder.order_for_type == "staff",
+        models.GuestOrder.created_at >= start,
+        models.GuestOrder.created_at < end,
+    ).order_by(models.GuestOrder.created_at.desc()):
+        name = row.staff_name or ""
+        all_rows.append({
+            "date": row.created_at,
+            "source": "STAFF_MEAL",
+            "description": f"Staff meal - {name}" if name else "Staff meal",
+            "amount": 0,
+            "created_by": row.name or "",
+            "category": "STAFF",
+        })
+
+    # Sort combined list by date descending
+    all_rows.sort(key=lambda r: r["date"] or datetime.min, reverse=True)
+
+    total = len(all_rows)
+    paginated = all_rows[offset:offset + limit]
+
+    entries = []
+    for r in paginated:
+        entries.append({
+            "date": r["date"].isoformat() if r["date"] else None,
+            "source": r["source"],
+            "description": r["description"],
+            "amount": r["amount"],
+            "created_by": r["created_by"],
+            "category": r["category"],
+        })
+
+    return {"entries": entries, "total": total, "limit": limit, "offset": offset}
+
+
+@router.get("/outflows/csv")
+def get_outflows_csv(
+    year_month: str = Query(default=None, description="YYYY-MM format, defaults to current month"),
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant),
+):
+    from auth_guards import enforce_admin_or_owner
+    enforce_admin_or_owner(current)
+
+    tenant_id = current["tenant_id"]
+    if not year_month:
+        now = datetime.now()
+        year_month = f"{now.year}-{now.month:02d}"
+
+    try:
+        start, end = _parse_ym(year_month)
+    except HTTPException:
+        start, end = _current_month_range()
+
+    from sqlalchemy import func, literal, String, Numeric
+    import csv, io
+
+    def generate():
+        yield "Date,Source,Description,Amount,Created By,Category\n"
+
+        def esc(val):
+            s = str(val) if val is not None else ""
+            return f'"{s}"' if "," in s or '"' in s else s
+
+        # Expense
+        for row in db.query(
+            models.CashTransaction.created_at,
+            models.CashTransaction.reason,
+            models.CashTransaction.amount,
+            models.User.name,
+            models.CashTransaction.type,
+        ).join(
+            models.User, models.User.id == models.CashTransaction.created_by
+        ).filter(
+            models.CashTransaction.tenant_id == tenant_id,
+            models.CashTransaction.direction == models.CashTransactionDirection.OUT,
+            models.CashTransaction.created_at >= start,
+            models.CashTransaction.created_at < end,
+        ).order_by(models.CashTransaction.created_at.desc()):
+            yield f"{esc(row.created_at)},{esc('EXPENSE')},{esc(row.reason)},{esc(float(row.amount or 0))},{esc(row.name)},{esc(row.type.value if hasattr(row.type, 'value') else row.type)}\n"
+
+        # Capital
+        for row in db.query(
+            models.CashTransaction.created_at,
+            models.CashTransaction.amount,
+            models.User.name,
+        ).join(
+            models.User, models.User.id == models.CashTransaction.created_by
+        ).filter(
+            models.CashTransaction.tenant_id == tenant_id,
+            models.CashTransaction.type == models.CashTransactionType.ADD_CASH,
+            models.CashTransaction.created_at >= start,
+            models.CashTransaction.created_at < end,
+        ).order_by(models.CashTransaction.created_at.desc()):
+            yield f"{esc(row.created_at)},{esc('CAPITAL')},{esc('Admin capital injection')},{esc(float(row.amount or 0))},{esc(row.name)},ADD_CASH\n"
+
+        # Staff meals
+        for row in db.query(
+            models.GuestOrder.created_at,
+            models.GuestOrder.staff_name,
+            models.User.name,
+        ).join(
+            models.User, models.User.id == models.GuestOrder.ordered_by_id, isouter=True
+        ).filter(
+            models.GuestOrder.tenant_id == tenant_id,
+            models.GuestOrder.order_for_type == "staff",
+            models.GuestOrder.created_at >= start,
+            models.GuestOrder.created_at < end,
+        ).order_by(models.GuestOrder.created_at.desc()):
+            name = row.staff_name or ""
+            desc = f"Staff meal - {name}" if name else "Staff meal"
+            yield f"{esc(row.created_at)},{esc('STAFF_MEAL')},{esc(desc)},0,{esc(row.name)},STAFF\n"
+
+    filename = f"outflows_{year_month}.csv"
+    return StreamingResponse(
+        generate(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

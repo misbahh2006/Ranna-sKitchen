@@ -1,0 +1,20 @@
+rate_limiter.py
+
+from datetime import datetime, timedelta
+from collections import defaultdict
+
+
+class InMemoryRateLimiter:
+    def __init__(self, max_requests: int = 20, window_seconds: int = 60):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._usage: dict[str, list[datetime]] = defaultdict(list)
+
+    def check(self, key: str) -> bool:
+        now = datetime.now()
+        cutoff = now - timedelta(seconds=self.window_seconds)
+        self._usage[key] = [t for t in self._usage[key] if t > cutoff]
+        if len(self._usage[key]) >= self.max_requests:
+            return False
+        self._usage[key].append(now)
+        return True

@@ -1,0 +1,524 @@
+folio.py
+
+"""
+DAY 3: Folio Engine — State Machine Ledger API.
+
+Critical Rules:
+1. Charges are IMMUTABLE (never edit, only add/void)
+2. LOCKED = immutability boundary (no add/void after lock)
+3. Only admin can void charges
+4. Idempotency enforced on charge creation
+
+Lock ordering (all mutating endpoints acquire row locks in this exact order,
+relative to other tables, to avoid deadlocks):
+    IdempotencyKey (checkout only, inside IdempotencyService) →
+    Folio →
+    FolioCharge →
+    InvoiceSequence (checkout only)
+
+Never acquire InvoiceSequence/FolioCharge before the Folio row lock. The
+checkout path wraps everything in IdempotencyService, so it takes the
+IdempotencyKey lock first — no other path ever holds an IdempotencyKey lock.
+"""
+from fastapi import APIRouter, Depends, HTTPException, status, Request
+from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from typing import List, Optional
+from datetime import datetime
+from decimal import Decimal
+import secrets
+import json
+import schemas
+from database import get_db
+from models import Folio, FolioCharge, FolioStatus, StayStatus, User, UserRole, Stay, FolioChargeSource, StayInvoice, InvoiceSequence
+from dependencies_tenant import get_current_user_with_tenant
+from schemas import FolioCreate, FolioChargeAdd, FolioVoidRequest, FolioOut, FolioChargeOut, StayCreate, StayOut
+from services.idempotency_service import IdempotencyService
+from services.audit_service import log_event
+from services.tax_service import TaxService
+
+class FolioStateMachine:
+    ALLOWED = {
+        "OPEN": ["LOCKED"],
+        "LOCKED": ["CLOSED"],
+        "CLOSED": []
+    }
+
+    @staticmethod
+    def validate_transition(current, target):
+        # Handle Enum objects
+        curr_val = current.value if hasattr(current, "value") else str(current)
+        target_val = target.value if hasattr(target, "value") else str(target)
+        allowed = FolioStateMachine.ALLOWED.get(curr_val)
+        if not allowed or target_val not in allowed:
+            raise HTTPException(status_code=400, detail=f"Invalid state transition: {curr_val} u2192 {target_val}")
+
+router = APIRouter(prefix="/folios", tags=["Folio Engine"])
+
+# ---------- Helper: Admin check ----------
+def require_admin(current: dict) -> None:
+    """Require ADMIN or OWNER role"""
+    role = current.get("role")
+    if role is not None and not isinstance(role, UserRole):
+        raise HTTPException(status_code=500, detail="Invalid user role configuration")
+    if role not in {UserRole.ADMIN, UserRole.OWNER}:
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+
+# ---------- Folio CRUD ----------
+
+
+
+@router.get("/{folio_id}", response_model=FolioOut)
+def get_folio(
+    folio_id: int,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """Get folio ledger view (source of truth)"""
+    tenant_id = current["tenant_id"]
+    folio = db.query(Folio).filter(
+        Folio.id == folio_id,
+        Folio.tenant_id == tenant_id
+    ).first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    return folio
+
+
+# ---------- Charges ----------
+@router.post("/{folio_id}/charges", response_model=FolioChargeOut)
+def add_charge(
+    folio_id: int,
+    data: FolioChargeAdd,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """
+    Add a charge to a folio (IMMUTABLE).
+    - Only OPEN folios accept charges
+    - Idempotency: if idempotency_key provided and matches, return existing
+    """
+    tenant_id = current["tenant_id"]
+    user_id = current.get("user_id")
+
+    # Row lock on the folio: serializes ALL folio mutations (add/void/lock/checkout)
+    # on the same folio. Prevents lost subtotal updates, double-add of the same
+    # idempotency_key (clean replay instead of IntegrityError 500), and charges
+    # being written after lock_folio commits.
+    folio = db.query(Folio).filter(
+        Folio.id == folio_id,
+        Folio.tenant_id == tenant_id
+    ).with_for_update().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    if folio.status != FolioStatus.OPEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot add charge: folio is {folio.status.value}"
+        )
+
+    # Idempotency check
+    if data.idempotency_key:
+        existing = db.query(FolioCharge).filter(
+            FolioCharge.idempotency_key == data.idempotency_key,
+            FolioCharge.tenant_id == tenant_id
+        ).first()
+        if existing:
+            return existing
+
+    # Compute line_total = quantity * rate (GST NOT included)
+    # PHASE_DECIMAL: Exact Decimal arithmetic — no float precision loss
+    line_total = Decimal(data.quantity) * Decimal(str(data.rate))
+    line_total_rounded = line_total.quantize(Decimal('0.01'))
+
+    charge = FolioCharge(
+        folio_id=folio_id,
+        tenant_id=tenant_id,
+        description=data.description,
+        quantity=data.quantity,
+        rate=Decimal(str(data.rate)),
+        line_total=line_total_rounded,
+        gst_category=data.gst_category.upper(),
+        source=FolioChargeSource(data.source.upper()),
+        source_id=data.source_id,
+        idempotency_key=data.idempotency_key,
+        is_voided=False,
+        created_by=user_id,
+        charge_date=data.charge_date or datetime.now()
+    )
+    db.add(charge)
+    # Explicit flush: SessionLocal has autoflush=False, so without this the
+    # pending INSERT is invisible to the SUM below and every charge would miss
+    # itself from the subtotal (lost-update style bug even without concurrency).
+    db.flush()
+
+    # Update folio subtotal cache — DB SUM returns Decimal for Numeric columns
+    subtotal_val = db.query(func.sum(FolioCharge.line_total)).filter(
+        FolioCharge.folio_id == folio_id, FolioCharge.is_voided == False
+    ).scalar() or Decimal("0")
+    folio.subtotal = subtotal_val
+    folio.total_amount = folio.subtotal
+
+    db.commit()
+    db.refresh(charge)
+    return charge
+
+
+@router.post("/{folio_id}/void-charge/{charge_id}", response_model=FolioChargeOut)
+def void_charge(
+    folio_id: int,
+    charge_id: int,
+    data: FolioVoidRequest,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """Void a charge (admin only). Charges are immutable → void instead of delete."""
+    require_admin(current)
+    tenant_id = current["tenant_id"]
+    user_id = current.get("user_id")
+
+    # Lock the folio row FIRST (consistent order: Folio → FolioCharge) so the
+    # void serializes against concurrent add_charge/void/lock/checkout. This also
+    # fixes the pre-existing NameError — `folio` was referenced but never defined.
+    folio = db.query(Folio).filter(
+        Folio.id == folio_id,
+        Folio.tenant_id == tenant_id
+    ).with_for_update().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    charge = db.query(FolioCharge).filter(
+        FolioCharge.id == charge_id,
+        FolioCharge.folio_id == folio_id,
+        FolioCharge.tenant_id == tenant_id
+    ).first()
+    if not charge:
+        raise HTTPException(status_code=404, detail="Charge not found")
+
+    if charge.is_voided:
+        raise HTTPException(status_code=400, detail="Charge already voided")
+
+    # Void
+    charge.is_voided = True
+    charge.void_reason = data.reason
+    charge.voided_by = user_id
+    charge.voided_at = datetime.now()
+    # Explicit flush (autoflush=False): persist the void before the SUM so the
+    # just-voided charge is excluded from the recomputed subtotal.
+    db.flush()
+
+    # Update folio subtotal cache
+    folio.subtotal = float(
+        db.query(func.sum(FolioCharge.line_total))
+        .filter(FolioCharge.folio_id == folio_id, FolioCharge.is_voided == False)
+        .scalar() or 0.0
+    )
+    folio.total_amount = folio.subtotal
+
+    db.commit()
+    db.refresh(charge)
+    return charge
+
+
+@router.post("/{folio_id}/lock", response_model=FolioOut)
+def lock_folio(
+    folio_id: int,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """
+    Lock folio: immutability boundary.
+    After locking, NO more charges can be added, and no voids allowed.
+    """
+    tenant_id = current["tenant_id"]
+    # Row lock: serializes against add_charge — guarantees no charge is written
+    # after this folio transitions to LOCKED.
+    folio = db.query(Folio).filter(
+        Folio.id == folio_id,
+        Folio.tenant_id == tenant_id
+    ).with_for_update().first()
+    if not folio:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    FolioStateMachine.validate_transition(folio.status, FolioStatus.LOCKED)
+
+    folio.status = FolioStatus.LOCKED
+    folio.locked_at = datetime.now()
+    db.commit()
+    db.refresh(folio)
+    return folio
+
+
+# ---------- Stay CRUD (linked to folios) ----------
+@router.post("/stays", response_model=StayOut)
+def create_stay(
+    data: StayCreate,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """
+    Check-in a guest: create Stay + auto-create main Folio.
+    One stay = one main folio (MVP).
+    """
+    from auth_guards import enforce_plan_feature
+    enforce_plan_feature(current, "can_add_rooms")
+    tenant_id = current["tenant_id"]
+    user_id = current.get("user_id")
+
+    # Generate stay number (pattern: STY-YYYYMMDD-NNNN)
+    date_str = datetime.now().strftime("%Y%m%d")
+    count = db.query(Stay).filter(
+        Stay.tenant_id == tenant_id,
+        Stay.checkin_time >= datetime.now().replace(hour=0, minute=0, second=0)
+    ).count()
+    stay_number = f"STY-{date_str}-{count + 1:04d}"
+
+    stay = Stay(
+        stay_number=stay_number,
+        tenant_id=tenant_id,
+        room_number=data.room_number,
+        guest_name=data.guest_name,
+        number_of_nights=data.number_of_nights,
+        room_rate_per_night=data.room_rate_per_night,
+        status=StayStatus.CHECKED_IN,
+        company_name=data.company_name,
+        company_gst=data.company_gst,
+        company_address=data.company_address,
+        company_city=data.company_city,
+        company_state=data.company_state,
+        created_by=user_id,
+        planned_checkout=data.planned_checkout
+    )
+    db.add(stay)
+    db.flush()  # Get stay.id
+
+    # Auto-create main folio
+    folio = Folio(
+        folio_number=f"FOL-{stay_number}-01",
+        stay_id=stay.id,
+        tenant_id=tenant_id,
+        status=FolioStatus.OPEN,
+        subtotal=0.0,
+        gst_amount=0.0,
+        total_amount=0.0,
+        created_by=user_id
+    )
+    db.add(folio)
+    db.commit()
+    db.refresh(stay)
+    return stay
+
+
+@router.get("/stays/{stay_id}", response_model=StayOut)
+def get_stay(
+    stay_id: int,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """Get stay by ID"""
+    from auth_guards import enforce_plan_feature
+    enforce_plan_feature(current, "can_add_rooms")
+    tenant_id = current["tenant_id"]
+    stay = db.query(Stay).filter(
+        Stay.id == stay_id,
+        Stay.tenant_id == tenant_id
+    ).first()
+    if not stay:
+        raise HTTPException(status_code=404, detail="Stay not found")
+    return stay
+
+
+# ---------- Checkout (Day 4) ----------
+@router.post("/checkout/{stay_id}", status_code=201)
+async def checkout(
+    stay_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """
+    Checkout endpoint - generates invoice from locked folio.
+    """
+    from auth_guards import enforce_plan_feature
+    enforce_plan_feature(current, "can_add_rooms")
+    tenant_id = current["tenant_id"]
+    user_id = current.get("user_id")
+
+    # Get request body safely for hash
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        body = {}
+
+    def _execute_checkout():
+        # Guardrail 2: Get folio and verify it's LOCKED
+        stay = db.query(Stay).filter(
+            Stay.id == stay_id,
+            Stay.tenant_id == tenant_id
+        ).first()
+        if not stay:
+            raise HTTPException(status_code=404, detail="Stay not found")
+
+        # Row lock on the folio: serializes checkout vs concurrent checkout
+        # (clean 409 on the double-checkout race instead of a unique-violation 500)
+        # and vs add_charge/void/lock on the same folio.
+        folio = db.query(Folio).filter(
+            Folio.stay_id == stay_id,
+            Folio.tenant_id == tenant_id
+        ).with_for_update().first()
+        if not folio:
+            raise HTTPException(status_code=404, detail="Folio not found for this stay")
+
+        # Phase 5: State Guard
+        FolioStateMachine.validate_transition(folio.status, FolioStatus.CLOSED)
+
+        # Guardrail 4: Check for existing invoice
+        existing_invoice = db.query(StayInvoice).filter_by(folio_id=folio.id).first()
+        if existing_invoice:
+            raise HTTPException(
+                status_code=409,
+                detail="Invoice already exists for this folio"
+            )
+
+        # Guardrail 5: Build snapshot BEFORE commit
+        charges = db.query(FolioCharge).filter(
+            FolioCharge.folio_id == folio.id,
+            FolioCharge.is_voided == False
+        ).all()
+
+        items = []
+        subtotal = Decimal("0")
+        total_sgst = Decimal("0")
+        total_cgst = Decimal("0")
+
+        for c in charges:
+            line_total = Decimal(str(c.line_total))
+            subtotal += line_total
+
+            # TAX CALCULATION (FOOD ONLY)
+            if c.gst_category == "FOOD":
+                tax = TaxService.calculate_food_tax(line_total)
+                total_sgst += tax["sgst"]
+                total_cgst += tax["cgst"]
+
+            items.append({
+                "id": c.id,
+                "category": str(c.source.value) if c.source else "UNKNOWN",
+                "description": c.description,
+                "quantity": c.quantity,
+                "rate": float(c.rate),
+                "line_total": float(c.line_total),
+                "gst_category": c.gst_category
+            })
+
+        total_gst = total_sgst + total_cgst
+        grand_total = subtotal + total_gst
+
+        # Build snapshot
+        snapshot = {
+            "folio_id": folio.id,
+            "generated_at": datetime.utcnow().isoformat(),
+            "items": items,
+            "totals": {
+                "subtotal": float(subtotal),
+                "gst": float(total_gst),
+                "grand_total": float(grand_total)
+            }
+        }
+
+        # Generate invoice number.
+        # Row lock on the per-tenant singleton sequence row: prevents duplicate
+        # invoice numbers under concurrent checkouts. Mirrors the savepoint
+        # retry pattern in crud.generate_bill_number() for the "no row yet"
+        # TOCTOU race (two concurrent first-checkouts for a tenant).
+        seq = db.query(InvoiceSequence).with_for_update().filter_by(tenant_id=tenant_id).first()
+        if not seq:
+            max_seq = db.query(InvoiceSequence).filter_by(tenant_id=tenant_id).order_by(
+                InvoiceSequence.next_number.desc()
+            ).first()
+            start_num = max_seq.next_number if max_seq else 1000
+            seq = InvoiceSequence(prefix="INV-", next_number=start_num, tenant_id=tenant_id)
+            db.add(seq)
+            try:
+                with db.begin_nested():
+                    db.flush()
+            except IntegrityError:
+                seq = db.query(InvoiceSequence).with_for_update().filter_by(tenant_id=tenant_id).first()
+        invoice_number = f"INV-{seq.next_number:04d}"
+        seq.next_number += 1
+
+        try:
+            invoice = StayInvoice(
+                invoice_number=invoice_number,
+                stay_id=stay.id,
+                folio_id=folio.id,
+                tenant_id=tenant_id,
+                subtotal=float(subtotal),
+                sgst_amount=float(total_sgst),
+                cgst_amount=float(total_cgst),
+                total_gst=float(total_gst),
+                total_amount=float(grand_total),
+                snapshot_json=snapshot,
+                locked_at=datetime.utcnow(),
+                created_by=user_id
+            )
+            db.add(invoice)
+
+            # Close folio
+            folio.status = FolioStatus.CLOSED
+
+            # Phase 3: Audit Logging
+            log_event(
+                event="CHECKOUT",
+                tenant_id=tenant_id,
+                details={
+                    "invoice_id": invoice.id,
+                    "status": "SUCCESS"
+                }
+            )
+
+            db.commit()
+            db.refresh(invoice)
+
+            return {
+                "id": invoice.id,
+                "invoice_number": invoice.invoice_number,
+                "subtotal": float(invoice.subtotal),
+                "total_gst": float(invoice.total_gst),
+                "total_amount": float(invoice.total_amount),
+                "status": "success"
+            }
+
+        except Exception as e:
+            db.rollback()
+            raise
+
+    return IdempotencyService.execute(
+        db=db,
+        key=request.headers.get("Idempotency-Key"),
+        endpoint="checkout",
+        request_body=body,
+        handler=_execute_checkout,
+        tenant_id=tenant_id
+    )
+
+
+# ---------- Invoice retrieval ----------
+@router.get("/invoice/{invoice_id}")
+def get_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    current: dict = Depends(get_current_user_with_tenant)
+):
+    """Get invoice by ID."""
+    tenant_id = current["tenant_id"]
+    invoice = db.query(StayInvoice).filter(
+        StayInvoice.id == invoice_id,
+        StayInvoice.tenant_id == tenant_id
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return invoice

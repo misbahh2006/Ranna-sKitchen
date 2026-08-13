@@ -1,0 +1,100 @@
+                                           --------------------billing_service.py--------------------------------------
+
+"""
+PHASE POS CORE: Billing Service
+Calculates bill for a session - only ACTIVE items
+"""
+from sqlalchemy.orm import Session, joinedload
+from decimal import Decimal
+import models
+import logging
+from services.tax_service import TaxService
+from utils.table_helpers import get_qt_location
+
+logger = logging.getLogger(__name__)
+
+
+def calculate_bill(db: Session, qt_id: int, tenant_id: int) -> dict:
+    """
+    Calculate bill for session.
+    Only counts ACTIVE items.
+    """
+    # Get session
+    qt = db.query(models.QT).options(
+        joinedload(models.QT.table)
+    ).filter(
+        models.QT.id == qt_id,
+        models.QT.tenant_id == tenant_id
+    ).first()
+
+    if not qt:
+        raise ValueError("Session not found")
+
+    # Get ACTIVE items only
+    items = db.query(models.QTItem).filter(
+        models.QTItem.qt_id == qt_id,
+        models.QTItem.tenant_id == tenant_id,
+        models.QTItem.status == "ACTIVE"
+    ).all()
+
+    # Aggregate items by name and rate
+    aggregated = {}
+    subtotal = Decimal("0")
+
+    for item in items:
+        line_total = Decimal(str(item.quantity)) * Decimal(str(item.rate))
+        subtotal += line_total
+
+        key = f"{item.menu_item_name}:{item.rate}"
+        if key in aggregated:
+            aggregated[key]["quantity"] += item.quantity
+            aggregated[key]["total"] = float(
+                Decimal(str(aggregated[key]["quantity"])) * Decimal(str(item.rate))
+            )
+        else:
+            aggregated[key] = {
+                "name": item.menu_item_name,
+                "quantity": item.quantity,
+                "rate": float(item.rate),
+                "total": float(line_total)
+            }
+
+    # NEW: Calculate tax via unified TaxService
+    # Default to 5% GST for legacy POS items
+    tax_result = TaxService.calculate_totals(subtotal, gst_included=True)
+
+    logger.info(f"Bill calculated: qt_id={qt_id}, subtotal={subtotal}, total={tax_result['grand_total']}")
+
+    return {
+        "qt_id": qt_id,
+        "room": get_qt_location(qt),
+        "items": list(aggregated.values()),
+        "subtotal": float(subtotal),
+        "sgst_amount": float(tax_result["sgst_amount"]),
+        "cgst_amount": float(tax_result["cgst_amount"]),
+        "gst_amount": float(tax_result["total_gst"]),
+        "total": float(tax_result["grand_total"]),
+        "billing_state": qt.billing_state
+    }
+
+
+def get_session_items(db: Session, qt_id: int, tenant_id: int) -> list:
+    """
+    Get all items for a session with their status.
+    """
+    items = db.query(models.QTItem).filter(
+        models.QTItem.qt_id == qt_id,
+        models.QTItem.tenant_id == tenant_id
+    ).all()
+
+    return [
+        {
+            "id": item.id,
+            "name": item.menu_item_name,
+            "quantity": item.quantity,
+            "rate": float(item.rate),
+            "status": item.status,
+            "total": float(Decimal(str(item.quantity)) * Decimal(str(item.rate)))
+        }
+        for item in items
+    ]

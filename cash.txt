@@ -1,0 +1,57 @@
+cash.py
+
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+from database import get_db
+from models import CashDrawer
+from dependencies_tenant import get_current_user_with_tenant, require_take_cash
+from schemas import (
+    DrawerOpenRequest, CashInRequest, CashOutRequest,
+    DrawerResponse, TransactionResponse,
+)
+from services.drawer_service import cash_in, cash_out
+
+router = APIRouter(prefix="/cash", tags=["Cash Drawer"])
+
+
+@router.post("/drawer/open", response_model=DrawerResponse)
+def open_drawer(
+    req: DrawerOpenRequest,
+    db: Session = Depends(get_db),
+    current: dict = Depends(require_take_cash())
+):
+    tenant_id = current["tenant_id"]
+    existing = db.query(CashDrawer).filter(
+        CashDrawer.tenant_id == tenant_id,
+        CashDrawer.status == "OPEN"
+    ).with_for_update().first()
+    if existing:
+        raise HTTPException(400, "Drawer already open")
+
+    drawer = CashDrawer(
+        tenant_id=tenant_id,
+        opened_by=current["user_id"],
+        opening_balance=req.opening_balance
+    )
+    db.add(drawer)
+    db.commit()
+    return drawer
+
+
+@router.post("/cash/in", response_model=TransactionResponse)
+def cash_in_api(
+    req: CashInRequest,
+    db: Session = Depends(get_db),
+    current: dict = Depends(require_take_cash())
+):
+    return cash_in(db, current["user"], current["tenant_id"], req.amount, req.bill_id)
+
+
+@router.post("/cash/out", response_model=TransactionResponse)
+def cash_out_api(
+    req: CashOutRequest,
+    db: Session = Depends(get_db),
+    current: dict = Depends(require_take_cash())
+):
+    return cash_out(db, current["user"], current["tenant_id"], req.amount, req.reason)

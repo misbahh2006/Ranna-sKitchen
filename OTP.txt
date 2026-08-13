@@ -1,0 +1,579 @@
+# OTP part
+
+
+    # ── Normal flow: generate PIN (or limits exceeded / device mismatch) ──
+    import random
+    pin_len = 6 if random.random() < 0.5 else 4
+    pin = f"{random.randint(10**(pin_len-1), 10**pin_len - 1)}"
+    pin_redis_key = f"pin:{tenant.id}:{db_qt.id}"
+    if rcli.is_up():
+        rcli.setex(pin_redis_key, 300, pin)
+    db_qt.approval_pin = None
+    db_qt.view_token = secrets.token_hex(32)
+
+    db.add(models.QTEventLog(
+        qt_id=db_qt.id, event_type="CREATED",
+        details="QR table order placed",
+        created_by=None, tenant_id=tenant.id,
+    ))
+    db.commit()
+    db.refresh(db_qt)
+
+    if limits_exceeded or device_mismatch:
+        flag_val = "LIMITS_EXCEEDED" if limits_exceeded else "DEVICE_MISMATCH"
+        try:
+            rcli.client.setex(f"order_flag:{tenant.id}:{db_qt.id}", 3600, flag_val)
+        except Exception:
+            pass
+
+    result = {"status": "created", "qt_id": db_qt.id, "qt_number": db_qt.qt_number,
+              "item_count": len(body.items), "session_type": session_type, "view_token": db_qt.view_token}
+
+    if body.idempotency_key and rcli.is_up():
+        rcli.setex(idem_key, 86400, json.dumps(result))
+
+    order_total = sum(float(i.rate) * i.quantity for i in db_qt.items) if db_qt.items else 0
+
+    from services.event_bus import event_bus
+    event_bus.publish(
+        tenant.id, "ORDER_PENDING_APPROVAL",
+        {"qt_id": db_qt.id, "qt_number": db_qt.qt_number, "table_id": table.id,
+         "table_number": table.table_number, "item_count": len(body.items), "total": order_total,
+         "session_type": session_type},
+    )
+
+    return result
+
+
+@limiter.limit("10/minute")
+@app.post("/public/{slug}/order/{qt_id}/add-items")
+def public_order_add_items(
+    request: Request,
+    slug: str,
+    qt_id: int,
+    body: schemas.PublicOrderRequest,
+    q: str = "",
+    v: str = "",
+    db: Session = Depends(get_db),
+):
+    """Public endpoint — QR guest adds items to an existing order ("Order More").
+
+    Appends to the SAME QT, flips it back to PENDING_APPROVAL, and stamps the
+    new items so the receptionist sees them highlighted with a NEW badge.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    from services.qr_service import validate_qr_token
+    from services.order_rounds import add_items_to_existing_order
+    from redis_client import redis_client
+
+    client_ip = request.client.host if request.client else "unknown"
+
+    # ── Rate limit layer 1: per-token ──
+    token_key = f"qr_add_token:{q}"
+    token_count = redis_client.client.incr(token_key) if redis_client.is_up() else 0
+    if redis_client.is_up() and token_count == 1:
+        redis_client.client.expire(token_key, 60)
+    if redis_client.is_up() and token_count > 5:
+        raise HTTPException(status_code=429, detail="rate_limit_exceeded")
+
+    # ── Rate limit layer 2: per-IP ──
+    ip_key = f"qr_add_ip:{client_ip}"
+    ip_count = redis_client.client.incr(ip_key) if redis_client.is_up() else 0
+    if redis_client.is_up() and ip_count == 1:
+        redis_client.client.expire(ip_key, 60)
+    if redis_client.is_up() and ip_count > 20:
+        raise HTTPException(status_code=429, detail="rate_limit_exceeded")
+
+    # ── Idempotency key (dedup) ──
+    if body.idempotency_key:
+        idem_key = f"idem:add:{q}:{qt_id}:{body.idempotency_key}"
+        existing_result = redis_client.get(idem_key) if redis_client.is_up() else None
+        if existing_result:
+            return json.loads(existing_result)
+
+    tenant = db.query(models.Tenant).filter(models.Tenant.slug == slug).first()
+    if not tenant:
+        raise HTTPException(status_code=404)
+    table = validate_qr_token(db, q)
+    if table.tenant_id != tenant.id:
+        raise HTTPException(status_code=400, detail="Invalid QR code")
+
+    if not body or not body.items:
+        raise HTTPException(status_code=400, detail="No items to add")
+
+    qt = db.query(models.QT).filter(
+        models.QT.id == qt_id,
+        models.QT.tenant_id == tenant.id,
+        models.QT.table_id == table.id,
+    ).first()
+    if not qt:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if qt.view_token and qt.view_token != v:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if qt.status in (models.QTStatus.BILLED, models.QTStatus.CANCELLED):
+        raise HTTPException(status_code=400, detail="Order is closed, cannot add items")
+
+    item_ids = [i.menu_item_id for i in body.items if i.menu_item_id]
+    menu_items = {mi.id: mi for mi in db.query(models.MenuItem).filter(
+        models.MenuItem.id.in_(item_ids),
+        models.MenuItem.tenant_id == tenant.id,
+    ).all()}
+
+    result = add_items_to_existing_order(db, qt, body.items, tenant.id, menu_items)
+    db.commit()
+    db.refresh(qt)
+
+
+import random
+    try:
+        from services.table_approval_service import _pin_key
+        pin_len = 6 if random.random() < 0.5 else 4
+        pin = f"{random.randint(10**(pin_len-1), 10**pin_len - 1)}"
+        redis_client.setex(_pin_key(tenant.id, qt.id), 300, pin)
+        result["pin"] = pin
+    except Exception as e:
+        logger.warning(f"Round-2 PIN generation failed for qt={qt.id}: {e}")
+
+    if body.idempotency_key and redis_client.is_up():
+        redis_client.setex(idem_key, 86400, json.dumps(result))
+
+    from services.event_bus import event_bus
+    event_bus.publish(
+        tenant.id, "ORDER_PENDING_APPROVAL",
+        {"qt_id": qt.id, "qt_number": qt.qt_number, "table_id": table.id,
+         "table_number": table.table_number, "item_count": result["item_count"],
+         "total": result["new_total"], "session_type": qt.session_type,
+         "is_round": True},
+    )
+
+    logger.info(f"QT={qt.id} round+{result['item_count']} items by guest (token)")
+    return result
+
+
+@limiter.limit("30/minute")
+@app.get("/public/{slug}/order/{qt_id}/status")
+def public_order_status(
+    request: Request,
+    slug: str,
+    qt_id: int,
+    q: str = "",
+    v: str = "",        # view_token — per-order secret
+    db: Session = Depends(get_db),
+):
+    """Public endpoint — QR guest checks order status.
+    Authenticated via QR token (table-level) + view_token (order-level).
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    from services.qr_service import validate_qr_token
+    from sqlalchemy.orm import joinedload
+    try:
+        tenant = db.query(models.Tenant).filter(models.Tenant.slug == slug).first()
+        if not tenant:
+            raise HTTPException(status_code=404)
+        table = validate_qr_token(db, q)
+        if table.tenant_id != tenant.id:
+            raise HTTPException(status_code=400)
+    except HTTPException:
+        logger.warning(f"Status validation failed: slug={slug}, qt_id={qt_id}")
+        raise HTTPException(status_code=404, detail="Invalid QR code")
+
+    qt = db.query(models.QT).options(
+        joinedload(models.QT.items),
+        joinedload(models.QT.kots).joinedload(models.KOT.kot_items),
+    ).filter(
+        models.QT.id == qt_id,
+        models.QT.tenant_id == tenant.id,
+        models.QT.table_id == table.id,
+    ).first()
+    if not qt:
+        logger.warning(f"Order not found: qt_id={qt_id}, slug={slug}")
+        raise HTTPException(status_code=404, detail="Invalid QR code")
+
+    if qt.view_token and qt.view_token != v:
+        logger.warning(f"View token mismatch: qt_id={qt_id}, slug={slug}")
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    qt_st = qt.status.value if hasattr(qt.status, "value") else qt.status
+    appr_st = qt.approval_status
+
+    kot_status = None
+    kot_items_statuses = []
+    if qt.kots:
+        latest_kot = sorted(qt.kots, key=lambda k: k.created_at or datetime.min, reverse=True)[0]
+        kot_status = latest_kot.status.value if hasattr(latest_kot.status, "value") else latest_kot.status
+        for ki in latest_kot.kot_items:
+            ks = ki.item_status.value if hasattr(ki.item_status, "value") else ki.item_status
+            kot_items_statuses.append({"name": ki.menu_item_name, "status": ks})
+
+    from services.order_rounds import compute_round_info
+    round_info = compute_round_info(qt)
+
+    items_out = [{
+        "id": i["id"],
+        "name": i["menu_item_name"],
+        "hindi_name": i["hindi_name"],
+        "quantity": i["quantity"],
+        "rate": i["rate"],
+        "is_new": i["is_new"],
+        "created_at": i["created_at"],
+    } for i in round_info["items"]]
+
+    # ── Session items: aggregate from all QTs sharing the same table session ──
+    session_items = None
+    if qt.table_session_id:
+        session_qts = db.query(models.QT).options(
+            joinedload(models.QT.items),
+        ).filter(
+            models.QT.table_session_id == qt.table_session_id,
+            models.QT.tenant_id == tenant.id,
+        ).all()
+        seen = {}
+        for sqt in session_qts:
+            src_label = "You" if sqt.source == "QR" else "Waiter"
+            for si in sqt.items:
+                key = (si.menu_item_name, float(si.rate))
+                if key in seen:
+                    seen[key]["quantity"] += si.quantity
+                else:
+                    seen[key] = {
+                        "name": si.menu_item_name,
+                        "hindi_name": si.hindi_name,
+                        "quantity": si.quantity,
+                        "rate": float(si.rate),
+                        "source": src_label,
+                    }
+        session_items = list(seen.values())
+
+    # ── Tax config for client-side bill calculation ──
+    tax_config = None
+    try:
+        from models import GSTConfig
+        gc = db.query(GSTConfig).filter(
+            GSTConfig.tenant_id == tenant.id
+        ).first()
+        if gc and gc.gst_enabled:
+            tax_config = {
+                "sgst_rate": float(gc.sgst_rate),
+                "cgst_rate": float(gc.cgst_rate),
+                "gst_enabled": gc.gst_enabled,
+            }
+    except Exception:
+        pass
+
+    # ── PIN from Redis (for guest self-verification) ──
+    pin_value = None
+    try:
+        from redis_client import redis_client as __rcli
+        pin_key = f"pin:{tenant.id}:{qt.id}"
+        if __rcli.is_up():
+            stored = __rcli.get(pin_key)
+            if stored:
+                pin_value = stored
+    except Exception:
+        pass
+
+    # ── Latest waiter call for this table (guest modal auto-dismiss) ──
+    waiter_call = None
+    try:
+        from models import WaiterCallLog
+        wc = db.query(WaiterCallLog).filter(
+            WaiterCallLog.tenant_id == tenant.id,
+            WaiterCallLog.table_id == table.id,
+        ).order_by(WaiterCallLog.created_at.desc()).first()
+        if wc:
+            waiter_call = {
+                "id": wc.id,
+                "status": wc.status,
+                "call_type": wc.call_type,
+                "table_number": wc.table_number,
+                "created_at": wc.created_at.isoformat() if wc.created_at else None,
+                "acknowledged_at": wc.acknowledged_at.isoformat() if wc.acknowledged_at else None,
+            }
+    except Exception:
+        pass
+
+    return {
+        "qt_id": qt.id,
+        "qt_number": qt.qt_number,
+        "status": qt_st,
+        "approval_status": appr_st,
+        "table_number": table.table_number,
+        "items": items_out,
+        "item_count": len(items_out),
+        "session_items": session_items,
+        "kot_status": kot_status,
+        "kot_items": kot_items_statuses,
+        "created_at": qt.created_at.isoformat() if qt.created_at else None,
+        "updated_at": qt.updated_at.isoformat() if qt.updated_at else None,
+        "has_new_items": round_info["has_new_items"],
+        "previous_total": round_info["previous_total"],
+        "new_total": round_info["new_total"],
+        "last_approved_at": qt.last_approved_at.isoformat() if qt.last_approved_at else None,
+        "tax_config": tax_config,
+        "pin": pin_value,
+        "guest_name": qt.guest_name or "",
+        "waiter_call": waiter_call,
+    }
+
+
+@limiter.limit("10/minute")
+@app.post("/public/{slug}/order/{qt_id}/verify-pin")
+def public_verify_order_pin(
+    request: Request,
+    slug: str,
+    qt_id: int,
+    q: str = "",
+    v: str = "",
+    body: dict = None,
+    db: Session = Depends(get_db),
+):
+    """Public endpoint — guest self-verifies their order PIN.
+    QR token + view_token authenticate. PIN checked against Redis.
+    On success, approves the order (creates KOT, notifies kitchen).
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    from services.qr_service import validate_qr_token
+    from services.table_approval_service import _pin_key
+
+    if not body or not body.get("pin"):
+        raise HTTPException(status_code=422, detail="PIN is required")
+
+    try:
+        tenant = db.query(models.Tenant).filter(models.Tenant.slug == slug).first()
+        if not tenant:
+            raise HTTPException(status_code=404)
+        table = validate_qr_token(db, q)
+        if table.tenant_id != tenant.id:
+            raise HTTPException(status_code=400)
+    except HTTPException:
+        raise HTTPException(status_code=404, detail="Invalid QR code")
+
+    client_ip = request.client.host if request.client else "unknown"
+
+    qt = db.query(models.QT).filter(
+        models.QT.id == qt_id,
+        models.QT.tenant_id == tenant.id,
+        models.QT.table_id == table.id,
+    ).first()
+    if not qt:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if qt.view_token and qt.view_token != v:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if qt.approval_status != models.ApprovalStatus.PENDING.value:
+        return {"status": qt.approval_status.value if hasattr(qt.approval_status, "value") else qt.approval_status, "qt_id": qt.id}
+
+    from redis_client import redis_client as __rcli
+    key = _pin_key(tenant.id, qt.id)
+    if not __rcli.is_up():
+        raise HTTPException(status_code=503, detail="Service unavailable")
+
+    # IP-based PIN fail rate limit: 3 wrong → 10 min ban
+    pin_fail_key = f"pin_fail_ip:{client_ip}"
+    try:
+        fail_count = __rcli.client.get(pin_fail_key)
+        if fail_count and int(fail_count) >= 3:
+            raise HTTPException(status_code=429, detail="Too many wrong PIN attempts. Try again later.")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    expected = __rcli.get(key)
+    if expected is None:
+        raise HTTPException(status_code=400, detail="PIN expired. Please ask a waiter to approve your order.")
+
+    submitted = body["pin"].strip()
+    if submitted != expected:
+        qt.pin_attempts = (qt.pin_attempts or 0) + 1
+        # Increment IP-based fail counter (10 min expiry)
+        try:
+            __rcli.client.incr(pin_fail_key)
+            __rcli.client.expire(pin_fail_key, 600)
+        except Exception:
+            pass
+        if qt.pin_attempts >= 3:
+            qt.approval_status = models.ApprovalStatus.PIN_LOCKED
+            try:
+                __rcli.client.setex(pin_fail_key, 600, "3")
+            except Exception:
+                pass
+            db.commit()
+            raise HTTPException(status_code=429, detail="PIN locked. Ask a waiter for help.")
+        db.commit()
+        raise HTTPException(status_code=400, detail=f"Incorrect PIN ({qt.pin_attempts}/3)")
+
+    # PIN correct — clean up and approve
+    try:
+        __rcli.client.delete(key)
+    except Exception:
+        pass
+
+    qt.approval_status = models.ApprovalStatus.APPROVED
+    qt.approved_at = datetime.now()
+    qt.pin_attempts = 0
+    db.commit()
+
+    # Reset IP fail counter on correct PIN
+    try:
+        __rcli.client.delete(pin_fail_key)
+    except Exception:
+        pass
+
+    # ── Create verified session & table session (1.5hr window, per device) ──
+    import hashlib
+    client_ip = request.client.host if request.client else "unknown"
+    ua = request.headers.get("User-Agent", "")
+    guest_device_id = (request.headers.get("X-Device-Id") or "").strip()
+    device_hash = hashlib.sha256(f"{client_ip}:{ua}:{guest_device_id}".encode()).hexdigest()
+    verified_key = f"verified:{tenant.id}:{table.id}:{device_hash[:16]}"
+    order_value = sum(float(i.rate) * i.quantity for i in qt.items) if qt.items else 0
+
+    # Create TableSession to link all orders in this session (reuse an existing
+    # ACTIVE one — round-2 re-approval must not create a duplicate session)
+    session_id_str = None
+    try:
+        existing_session = db.query(models.TableSession).filter(
+            models.TableSession.table_id == table.id,
+            models.TableSession.tenant_id == tenant.id,
+            models.TableSession.status == models.SessionStatus.ACTIVE,
+        ).first()
+        if existing_session:
+            existing_session.order_count = (existing_session.order_count or 0) + 1
+            existing_session.last_activity_at = datetime.now()
+            qt.table_session_id = existing_session.id
+            db.commit()
+            session_id_str = str(existing_session.id)
+        else:
+            session_obj = models.TableSession(
+                table_id=table.id,
+                tenant_id=tenant.id,
+                session_type=qt.session_type or "DINE_IN",
+                guest_name=qt.guest_name or "",
+                status=models.SessionStatus.ACTIVE,
+                source="QR",
+                started_at=datetime.now(),
+                last_activity_at=datetime.now(),
+                order_count=1,
+            )
+            db.add(session_obj)
+            db.flush()
+            qt.table_session_id = session_obj.id
+            db.commit()
+            session_id_str = str(session_obj.id)
+    except Exception as e:
+        logger.warning(f"TableSession creation failed: {e}")
+
+    try:
+        mapping = {
+            "device_hash": device_hash,
+            "order_count": "1",
+            "total_value": str(order_value),
+            "verified_at": datetime.now().isoformat(),
+        }
+        if session_id_str:
+            mapping["session_id"] = session_id_str
+        __rcli.client.hset(verified_key, mapping=mapping)
+        __rcli.client.expire(verified_key, 5400)
+    except Exception:
+        pass
+
+    # Create KOT for kitchen visibility
+    from services.table_approval_service import _create_kot_for_qt
+    try:
+        _create_kot_for_qt(db, qt)
+        db.commit()
+    except Exception as e:
+        logger.warning(f"KOT creation failed for qt={qt.id}: {e}")
+
+    from services.event_bus import event_bus
+    event_bus.publish(tenant.id, "ORDER_APPROVED",
+        {"qt_id": qt.id, "qt_number": qt.qt_number, "table_id": table.id,
+         "table_number": table.table_number, "approved_by": None,
+         "source": "guest_pin"})
+
+    return {"status": "approved", "qt_id": qt.id}
+
+
+@limiter.limit("10/minute")
+@app.post("/public/{slug}/order/{qt_id}/close-session")
+def public_close_session(
+    request: Request,
+    slug: str,
+    qt_id: int,
+    q: str = "",
+    v: str = "",
+    db: Session = Depends(get_db),
+):
+    """Public endpoint — guest ends their dining session.
+    Closes the TableSession, clears Redis verified session.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+    from services.qr_service import validate_qr_token
+
+    tenant = db.query(models.Tenant).filter(models.Tenant.slug == slug).first()
+    if not tenant:
+        raise HTTPException(status_code=404)
+    table = validate_qr_token(db, q)
+    if table.tenant_id != tenant.id:
+        raise HTTPException(status_code=400)
+
+    qt = db.query(models.QT).filter(
+        models.QT.id == qt_id,
+        models.QT.tenant_id == tenant.id,
+        models.QT.table_id == table.id,
+    ).first()
+    if not qt:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if qt.view_token and qt.view_token != v:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    if qt.table_session_id:
+        try:
+            db.query(models.TableSession).filter(
+                models.TableSession.id == qt.table_session_id,
+                models.TableSession.tenant_id == tenant.id,
+            ).update({
+                "status": models.SessionStatus.COMPLETED,
+                "completed_at": datetime.now(),
+            })
+        except Exception as e:
+            logger.warning(f"Close session failed for qt={qt.id}: {e}")
+
+    # Mark the order as closed-by-guest so a NEW guest at this table is allowed
+    # to order immediately (bill stays per-QT — never colab'd with the old one).
+    try:
+        db.add(models.QTEventLog(
+            qt_id=qt.id,
+            event_type="CLOSED_BY_GUEST",
+            details="Guest closed their order via the guest link",
+            created_by=None,
+            tenant_id=tenant.id,
+        ))
+        # An order that was never approved/served is abandoned → cancel it.
+        if qt.approval_status == models.ApprovalStatus.PENDING and qt.status not in (
+            models.QTStatus.BILLED, models.QTStatus.CANCELLED,
+        ):
+            qt.status = models.QTStatus.CANCELLED
+        db.commit()
+    except Exception as e:
+        logger.warning(f"Close-session marker failed for qt={qt.id}: {e}")
+
+    # Clear this device's Redis verified session (device-scoped key)
+    from redis_client import redis_client as __rcli
+    try:
+        import hashlib
+        _ip = request.client.host if request.client else "unknown"
+        _ua = request.headers.get("User-Agent", "")
+        _dev = (request.headers.get("X-Device-Id") or "").strip()
+        _dh = hashlib.sha256(f"{_ip}:{_ua}:{_dev}".encode()).hexdigest()
+        __rcli.client.delete(f"verified:{tenant.id}:{table.id}:{_dh[:16]}")
+    except Exception:
+        pass
+
+    return {"status": "closed", "qt_id": qt.id}

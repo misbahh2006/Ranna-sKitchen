@@ -1,0 +1,453 @@
+pdf_bill.py
+
+"""
+Bill PDF Generator for Backend - Phase 10 Enhanced Layout
+Generates professional A5 landscape PDF bills using ReportLab
+A5 Landscape: 210mm x 148mm
+"""
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A5, landscape
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image
+from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+from io import BytesIO
+from datetime import datetime
+import os
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+
+def generate_bill_pdf(bill_data, company_info=None):
+    """
+    Generate a professional A5 landscape PDF bill with enhanced layout
+
+    Args:
+        bill_data: Dictionary containing bill information
+        company_info: Dictionary containing company information
+
+    Returns:
+        BytesIO: PDF file as bytes
+    """
+    # Create PDF buffer
+    buffer = BytesIO()
+
+    # Get bill type early (needed for header section)
+    is_gst_bill = bill_data.get('is_gst_bill', True)
+
+    # A5 Landscape: 210mm x 148mm
+    # Using smaller margins to fit more content
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A5),
+        rightMargin=8*mm,
+        leftMargin=8*mm,
+        topMargin=8*mm,
+        bottomMargin=8*mm
+    )
+
+    # Container for the 'Flowable' objects
+    elements = []
+
+    # Styles
+    styles = getSampleStyleSheet()
+
+    # Custom styles - using smaller fonts to fit A5
+    title_style = ParagraphStyle(
+        'CustomTitle',
+        parent=styles['Heading1'],
+        fontSize=14,
+        textColor=colors.HexColor('#2980b9'),
+        spaceAfter=2,
+        alignment=TA_CENTER,
+        fontName='Helvetica-Bold'
+    )
+
+    legal_name_style = ParagraphStyle(
+        'LegalName',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=colors.HexColor('#333333'),
+        alignment=TA_CENTER,
+        fontName='Helvetica-Bold',
+        spaceAfter=2
+    )
+
+    address_style = ParagraphStyle(
+        'Address',
+        parent=styles['Normal'],
+        fontSize=8,
+        textColor=colors.HexColor('#666666'),
+        alignment=TA_CENTER,
+        spaceAfter=1
+    )
+
+    gst_style = ParagraphStyle(
+        'GST',
+        parent=styles['Normal'],
+        fontSize=8,
+        textColor=colors.HexColor('#666666'),
+        alignment=TA_CENTER,
+        fontName='Helvetica-Bold',
+        spaceAfter=4
+    )
+
+    bill_type_style = ParagraphStyle(
+        'BillType',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=colors.white,
+        alignment=TA_CENTER,
+        fontName='Helvetica-Bold'
+    )
+
+    label_style = ParagraphStyle(
+        'Label',
+        parent=styles['Normal'],
+        fontSize=8,
+        textColor=colors.HexColor('#555555'),
+        fontName='Helvetica'
+    )
+
+    value_style = ParagraphStyle(
+        'Value',
+        parent=styles['Normal'],
+        fontSize=8,
+        textColor=colors.black,
+        fontName='Helvetica-Bold'
+    )
+
+    small_value_style = ParagraphStyle(
+        'SmallValue',
+        parent=styles['Normal'],
+        fontSize=7,
+        textColor=colors.black,
+        fontName='Helvetica'
+    )
+
+    total_style = ParagraphStyle(
+        'Total',
+        parent=styles['Normal'],
+        fontSize=10,
+        textColor=colors.black,
+        fontName='Helvetica-Bold',
+        alignment=TA_RIGHT
+    )
+
+    footer_style = ParagraphStyle(
+        'Footer',
+        parent=styles['Normal'],
+        fontSize=7,
+        textColor=colors.HexColor('#666666'),
+        alignment=TA_CENTER,
+        fontName='Helvetica-Oblique'
+    )
+
+    signature_style = ParagraphStyle(
+        'Signature',
+        parent=styles['Normal'],
+        fontSize=8,
+        textColor=colors.black,
+        alignment=TA_RIGHT,
+        fontName='Helvetica'
+    )
+
+    # ===== HEADER SECTION WITH LOGO =====
+    # Check if logo exists
+    logo_url = company_info.get('logo_url') if company_info else None
+    has_logo = logo_url and os.path.exists(f"static{logo_url}")
+
+    # Company Name (Legal Name or Display Name)
+    legal_name = company_info.get('legal_name') if company_info else None
+    company_name = company_info.get('company_name', 'RESTAURANT') if company_info else 'RESTAURANT'
+    # Only show legal name for GST bills, otherwise show company name
+    display_name = legal_name if (is_gst_bill and legal_name) else company_name
+
+    # Create header data
+    header_data = []
+
+    if has_logo:
+        # Logo + Company info side by side
+        logo_path = f"static{logo_url}"
+        try:
+            # Resize logo to fit nicely (max height 20mm)
+            logo = Image(logo_path, width=25*mm, height=20*mm)
+            logo.hAlign = 'CENTER'
+
+            company_text = f"<b>{display_name}</b>"
+            # Only show GST number for GST bills
+            if is_gst_bill and company_info.get('gst_number'):
+                company_text += f"<br/><font size='7'>GST: {company_info['gst_number']}</font>"
+
+            header_data.append([logo, Paragraph(company_text, legal_name_style)])
+        except Exception:
+            logger.debug("Logo rendering failed, falling back to text-only header")
+
+            elements.append(Paragraph(f"<b>{display_name}</b>", title_style))
+    else:
+        elements.append(Paragraph(f"<b>{display_name}</b>", title_style))
+        # Show GST number for GST bills even without logo
+        if is_gst_bill and company_info and company_info.get('gst_number'):
+            elements.append(Paragraph(f"GST: {company_info['gst_number']}", gst_style))
+
+    # Hotel Address - Single line format
+    address_parts = []
+    if company_info:
+        if company_info.get('address_line1'):
+            address_parts.append(company_info['address_line1'])
+        city_state_parts = []
+        if company_info.get('city'):
+            city_state_parts.append(company_info['city'])
+        if company_info.get('state'):
+            city_state_parts.append(company_info['state'])
+        if city_state_parts:
+            address_parts.append('-'.join(city_state_parts))
+
+    if address_parts:
+        address_line = ', '.join(address_parts)
+        elements.append(Paragraph(address_line, address_style))
+
+    # Phone Number
+    if company_info and company_info.get('phone'):
+        elements.append(Paragraph(f"Ph: {company_info['phone']}", address_style))
+
+    # Separator line
+    elements.append(Spacer(1, 3))
+
+    # ===== BILL TYPE BANNER =====
+    # is_gst_bill already defined at top of function
+    bill_type = "TAX INVOICE" if is_gst_bill else "BILL OF SUPPLY"
+    bill_type_color = colors.HexColor('#27ae60') if is_gst_bill else colors.HexColor('#f39c12')
+
+    bill_type_data = [[Paragraph(bill_type, bill_type_style)]]
+    bill_type_table = Table(bill_type_data, colWidths=[194*mm])
+    bill_type_table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), bill_type_color),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('TOPPADDING', (0, 0), (-1, -1), 4),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+    ]))
+    elements.append(bill_type_table)
+    elements.append(Spacer(1, 4))
+
+    # ===== BILL INFORMATION - TWO COLUMNS =====
+    # Parse date/time
+    created_at = bill_data.get('created_at')
+    if created_at:
+        if isinstance(created_at, str):
+            created_at = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
+        date_str = created_at.strftime('%d-%m-%Y')
+        time_str = created_at.strftime('%H:%M')
+    else:
+        date_str = datetime.now().strftime('%d-%m-%Y')
+        time_str = datetime.now().strftime('%H:%M')
+
+    bill_number = bill_data.get('bill_number', 'N/A')
+
+    # Build bill info section - simplified layout
+    room_table = bill_data.get('room_or_table_number', 'N/A')
+    bill_type_label = bill_data.get('billing_type', 'Table')
+    customer_name = bill_data.get('customer_name', '')
+
+    # Guest Company Info
+    guest_company = bill_data.get('guest_company_name', '')
+    guest_company_address = bill_data.get('guest_company_address', '')
+    guest_company_gst = bill_data.get('guest_company_gst', '')
+
+    # Create two-column layout using simpler approach
+    # Left side: Guest info, Right side: Bill info
+
+    # Build left column content
+    left_content = f"<b>{bill_type_label} No.:</b> {room_table}<br/>"
+    if customer_name:
+        left_content += f"<b>Name:</b> {customer_name}<br/>"
+    if guest_company:
+        left_content += f"<b>Company:</b> {guest_company}<br/>"
+    if guest_company_address:
+        left_content += f"<b>Co. Address:</b> {guest_company_address}<br/>"
+    if guest_company_gst:
+        left_content += f"<b>Co. GST:</b> {guest_company_gst}"
+
+    # Build right column content - Invoice # on one line, Date and Time together
+    right_content = f"<b>{'Invoice' if is_gst_bill else 'Bill'} #:</b> {bill_number}<br/>"
+    right_content += f"<b>Date:</b> {date_str} &nbsp;&nbsp; <b>Time:</b> {time_str}"
+
+    # Create simple two-column table
+    bill_info_data = [
+        [Paragraph(left_content, label_style), Paragraph(right_content, value_style)]
+    ]
+
+    bill_info_table = Table(bill_info_data, colWidths=[95*mm, 79*mm])
+    bill_info_table.setStyle(TableStyle([
+        ('ALIGN', (0, 0), (0, 0), 'LEFT'),
+        ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('TOPPADDING', (0, 0), (-1, -1), 2),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+    ]))
+    elements.append(bill_info_table)
+
+    elements.append(Spacer(1, 4))
+
+    # ===== ITEMS TABLE =====
+    items = bill_data.get('items', [])
+
+    # Table headers
+    table_data = [['Item Description', 'Qty', 'Rate', 'Amount']]
+
+    # Table rows - compact format for A5
+    for item in items:
+        item_name = item.get('menu_item_name', 'Unknown Item')
+        qty = str(item.get('quantity', 0))
+        rate = f"Rs. {item.get('rate', 0):.2f}"
+        amount = f"Rs. {(item.get('quantity', 0) * item.get('rate', 0)):.2f}"
+        table_data.append([item_name, qty, rate, amount])
+
+    # Create items table - compact styling
+    items_table = Table(table_data, colWidths=[100*mm, 18*mm, 28*mm, 28*mm])
+    items_table.setStyle(TableStyle([
+        # Header style
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#2980b9')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, 0), 8),
+        ('BOTTOMPADDING', (0, 0), (-1, 0), 4),
+        ('TOPPADDING', (0, 0), (-1, 0), 4),
+
+        # Body style
+        ('TEXTCOLOR', (0, 1), (-1, -1), colors.black),
+        ('ALIGN', (0, 1), (0, -1), 'LEFT'),
+        ('ALIGN', (1, 1), (-1, -1), 'CENTER'),
+        ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
+        ('FONTSIZE', (0, 1), (-1, -1), 8),
+        ('TOPPADDING', (0, 1), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 1), (-1, -1), 3),
+
+        # Grid
+        ('LINEBELOW', (0, 0), (-1, -2), 0.25, colors.grey),
+        ('LINEBELOW', (0, -1), (-1, -1), 0.5, colors.HexColor('#2980b9')),
+    ]))
+    elements.append(items_table)
+    elements.append(Spacer(1, 4))
+
+    # ===== TOTALS SECTION =====
+    totals_data = []
+
+    # Gross Total (Subtotal) - Calculate correctly since total_amount includes GST
+    total_amount = float(bill_data.get('total_amount', 0))
+    gst_amount = float(bill_data.get('gst_amount', 0))
+    sgst_amount = float(bill_data.get('sgst_amount', 0))
+    cgst_amount = float(bill_data.get('cgst_amount', 0))
+    discount_amount = float(bill_data.get('discount_amount', 0))
+    discount_reason = bill_data.get('discount_reason', '')
+    is_gst_bill = bill_data.get('is_gst_bill', False)
+
+    # Calculate subtotal: if GST is included, total_amount already has GST, so subtract it
+    if is_gst_bill and gst_amount > 0:
+        subtotal = total_amount - gst_amount
+    else:
+        subtotal = total_amount
+
+    # Helper function for right-aligned lines with precise spacing
+    def right_line(label, value, bold=False):
+        # Pad label to fixed width, then add 4 spaces before value for alignment
+        max_label_width = 25
+        padded_label = label.ljust(max_label_width)
+        line = f"{padded_label}    {value}"
+        if bold:
+            return Paragraph(
+                f'<para alignment="right"><b>{line}</b></para>',
+                total_style
+            )
+        return Paragraph(
+            f'<para alignment="right">{line}</para>',
+            value_style
+        )
+
+    # Discount line - show if discount was applied (ABOVE Gross Total)
+    if discount_amount and discount_amount > 0:
+        discount_label = "Discount:"
+        if discount_reason:
+            discount_label = f"Discount ({discount_reason}):"
+        totals_data.append([right_line(discount_label, f"- Rs. {discount_amount:.2f}")])
+
+    # Gross Total (after discount)
+    totals_data.append([right_line("Gross Total:", f"Rs. {subtotal:.2f}")])
+
+    # GST breakdown for GST bills — calculate effective rate
+    if is_gst_bill and gst_amount > 0:
+        sgst_pct = (sgst_amount / subtotal * 100) if sgst_amount > 0 and subtotal > 0 else 2.5
+        cgst_pct = (cgst_amount / subtotal * 100) if cgst_amount > 0 and subtotal > 0 else 2.5
+        if sgst_amount > 0:
+            totals_data.append([right_line(f"SGST ({sgst_pct:.2f}%):", f"Rs. {sgst_amount:.2f}")])
+        if cgst_amount > 0:
+            totals_data.append([right_line(f"CGST ({cgst_pct:.2f}%):", f"Rs. {cgst_amount:.2f}")])
+    else:
+        totals_data.append([right_line("GST:", "Not Applicable")])
+
+    # Grand Total
+    grand_total = total_amount
+    totals_data.append([right_line("Grand Total:", f"Rs. {grand_total:.2f}", bold=True)])
+
+    # Single column table - full width, right-aligned
+    totals_table = Table(totals_data, colWidths=[174*mm])
+    totals_table.setStyle(TableStyle([
+        ('TOPPADDING', (0, 0), (-1, -1), 1),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 1),
+        ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#f5f5f5')),
+    ]))
+    elements.append(totals_table)
+
+    elements.append(Spacer(1, 6))
+
+    # ===== FOOTER SECTION =====
+    footer_data = []
+
+    # Left: Thank you message
+    footer_note = "Bill of Supply" if not is_gst_bill else "Tax Invoice"
+    thank_you = f"Thank you for your visit! This is a {footer_note}."
+
+    # Right: Signature line
+    signature = "Sign Receptionist"
+
+    footer_data.append([Paragraph(thank_you, footer_style),
+                        Paragraph(signature, signature_style)])
+
+    footer_table = Table(footer_data, colWidths=[140*mm, 34*mm])
+    footer_table.setStyle(TableStyle([
+        ('ALIGN', (0, 0), (0, 0), 'LEFT'),
+        ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+    ]))
+    elements.append(footer_table)
+
+    # Build PDF
+    doc.build(elements)
+
+    # Get PDF bytes
+    pdf = buffer.getvalue()
+    buffer.close()
+
+    return pdf
+
+
+def get_bill_pdf_response(bill_data, company_info=None):
+    """
+    Generate bill PDF and return as HTTP response
+
+    Args:
+        bill_data: Dictionary containing bill information
+        company_info: Dictionary containing company information
+
+    Returns:
+        tuple: (pdf_bytes, filename)
+    """
+    pdf_bytes = generate_bill_pdf(bill_data, company_info)
+    bill_number = bill_data.get('bill_number', 'bill')
+    filename = f"{bill_number}_{datetime.now().strftime('%Y%m%d')}.pdf"
+    return pdf_bytes, filename
