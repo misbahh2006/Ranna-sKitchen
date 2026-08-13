@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import DeliveryArea, Customer
+from app.model import DeliveryArea, Customer
 from app.schemas import DeliveryAreaResponse, ServiceabilityCheckRequest, ServiceabilityCheckResponse
 from app.utils import get_current_customer
 

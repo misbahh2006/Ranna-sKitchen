@@ -2,11 +2,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Customer , CustomerAddress, DeliveryArea
+from app.model import Customer , CustomerAddress, DeliveryArea, Order
 from app.schemas import (
     CustomerCreate,
     CustomerUpdate,
-    CustomerResponse, CustomerAddressResponse, CustomerAddressCreate, CustomerAddressUpdate
+    CustomerResponse, CustomerAddressResponse, CustomerAddressCreate, CustomerAddressUpdate,
+    CustomerOrderOut
 )
 from app.utils import get_current_customer, hash_password
 
@@ -221,4 +222,38 @@ def delete_customer_address(
     db.commit()
 
     return {"message": "Address deleted successfully"}
+
+
+@router.get("/me/orders/{order_id}", response_model=CustomerOrderOut)
+def my_order(
+    order_id: int,
+    customer: Customer = Depends(get_current_customer),
+    db: Session = Depends(get_db)
+):
+    order = db.query(Order).filter(
+        Order.id == order_id,
+        Order.customer_id == customer.id
+    ).first()
+
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    return CustomerOrderOut(
+        id=order.id,
+        customer_id=order.customer_id,
+        delivery_address=order.address.address if order.address else None,
+        area_name=order.area.name if order.area else None,
+        order_status=order.order_status,
+        payment_type=order.payment_type,
+        payment_status=order.payment_status,
+        subtotal=order.subtotal,
+        delivery_charge=order.delivery_charge,
+        total_amount=order.total_amount,
+        created_at=order.created_at,
+        delivery_otp=order.delivery_otp if order.delivery_otp_generated_at and not order.delivery_otp_used_at else None,
+        delivery_otp_expiry=order.delivery_otp_expiry,
+        picked_up_at=order.picked_up_at,
+        out_for_delivery_at=order.out_for_delivery_at,
+        delivered_at=order.delivered_at,
+    )
 

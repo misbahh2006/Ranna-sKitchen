@@ -1,24 +1,22 @@
 import os
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.security import HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Customer 
+from app.model import Customer 
 from app.schemas import (
     TokenResponse,
     RegisterRequest,
     LoginRequest,   
 
 )
-from app.utils import create_access_token, hash_password, verify_password
+from app.utils import create_access_token, hash_password, verify_password, ACCESS_TOKEN_EXPIRE_MINUTES
 from dotenv import load_dotenv
 
 load_dotenv()
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
-security = HTTPBearer()
 
 
 
@@ -46,7 +44,7 @@ def register_customer(
         phone_number=register_request.phone_number,
         other_phone_number=register_request.other_phone_number,
         password_hash=hash_password(register_request.password),
-        auth_provider=os.getenv("AUTH_PROVIDER_LOCAL")
+        auth_provider=os.getenv("AUTH_PROVIDER_LOCAL", "local")
     )
 
     db.add(new_customer)
@@ -54,9 +52,13 @@ def register_customer(
     db.refresh(new_customer)
 
     # Generate access token
-    token_data = create_access_token(user_id=new_customer.id)
+    token = create_access_token(new_customer.id, "CUSTOMER")
 
-    return TokenResponse(**token_data)
+    return TokenResponse(
+        access_token=token,
+        token_type="bearer",
+        expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -77,9 +79,13 @@ def login_customer(
         )
 
     # Generate access token
-    token_data = create_access_token(user_id=customer.id)
+    token = create_access_token(customer.id, "CUSTOMER")
 
-    return TokenResponse(**token_data)
+    return TokenResponse(
+        access_token=token,
+        token_type="bearer",
+        expires_in=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+    )
 
 
 

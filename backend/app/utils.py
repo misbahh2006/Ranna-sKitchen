@@ -1,73 +1,167 @@
-from datetime import datetime, timedelta, timezone
-from jose import jwt, JWTError
-from passlib.context import CryptContext
 import os
-from dotenv import load_dotenv
-from fastapi import Depends, HTTPException
-from sqlalchemy.orm import Session
-from app.database import get_db
-from app.models import Customer
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-security = HTTPBearer()
+from datetime import datetime, timedelta, timezone
 
-# ── Config ───────────────────────────────────────────────────
+import bcrypt
+import jwt
+from dotenv import load_dotenv
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.orm import Session
+
+from app.model import Rider, Customer
+from app.database import get_db
+
 load_dotenv()
 
-SECRET_KEY = os.getenv("SECRET_KEY")
-if not SECRET_KEY:
-    raise RuntimeError("SECRET_KEY must be set in .env")
+SECRET_KEY = os.getenv("JWT_SECRET_KEY", "change-me-in-env")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = int(
+    os.getenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "30")
+)
 
-ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "30"))
-
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-
-# ── JWT ──────────────────────────────────────────────────────
-
-def create_access_token(user_id: int) -> dict:
-    expiry = datetime.now(timezone.utc) + timedelta(minutes=EXPIRE_MINUTES)
-    payload = {
-        "sub": str(user_id),
-        "exp": expiry,
-        "iat": datetime.now(timezone.utc),
-    }
-    token = jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-        "expires_in": EXPIRE_MINUTES * 60,
-    }
-
-
-def verify_access_token(token: str) -> int:
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        return int(payload["sub"])
-    except JWTError:
-       
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-
-
-
-
-# ── Bcrypt ───────────────────────────────────────────────────
 
 def hash_password(password: str) -> str:
-    return pwd_context.hash(password)
+    return bcrypt.hashpw(
+        password.encode("utf-8"),
+        bcrypt.gensalt()
+    ).decode("utf-8")
 
 
-def verify_password(plain: str, hashed: str) -> bool:
-    return pwd_context.verify(plain, hashed)
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(
+            password.encode("utf-8"),
+            password_hash.encode("utf-8")
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+def create_access_token(subject, role: str) -> str:
+    payload = {
+        "sub": str(subject),
+        "role": role,
+        "exp": datetime.now(timezone.utc)
+        + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+    }
+
+    return jwt.encode(
+        payload,
+        SECRET_KEY,
+        algorithm=ALGORITHM
+    )
+
+
+def decode_access_token(token: str) -> dict:
+    return jwt.decode(
+        token,
+        SECRET_KEY,
+        algorithms=[ALGORITHM]
+    )
+
+
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_current_rider(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> Rider:
+
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    if credentials is None:
+        raise credentials_exception
+
+    token = credentials.credentials
+
+    try:
+        payload = decode_access_token(token)
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+        raise credentials_exception
+
+    if payload.get("role") != "RIDER":
+        raise credentials_exception
+
+    user_id = payload.get("sub")
+
+    if user_id is None:
+        raise credentials_exception
+
+    try:
+        user_id = int(user_id)
+    except (ValueError, TypeError):
+        raise credentials_exception
+
+    rider = (
+        db.query(Rider)
+        .filter(Rider.user_id == user_id)
+        .first()
+    )
+
+    if rider is None:
+        raise credentials_exception
+
+    if not rider.active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Rider account inactive",
+        )
+
+    return rider
 
 
 def get_current_customer(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: Session = Depends(get_db)
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
 ) -> Customer:
+
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    if credentials is None:
+        raise credentials_exception
+
     token = credentials.credentials
-    user_id = verify_access_token(token)
-    customer = db.query(Customer).filter(Customer.id == user_id).first()
-    if not customer:
-        raise HTTPException(status_code=404, detail="Customer not found")
+
+    try:
+        payload = decode_access_token(token)
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError):
+        raise credentials_exception
+
+    if payload.get("role") != "CUSTOMER":
+        raise credentials_exception
+
+    user_id = payload.get("sub")
+
+    if user_id is None:
+        raise credentials_exception
+
+    try:
+        user_id = int(user_id)
+    except (ValueError, TypeError):
+        raise credentials_exception
+
+    customer = (
+        db.query(Customer)
+        .filter(Customer.id == user_id)
+        .first()
+    )
+
+    if customer is None:
+        raise credentials_exception
+
+    if customer.account_status != "Active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Customer account inactive",
+        )
+
     return customer
