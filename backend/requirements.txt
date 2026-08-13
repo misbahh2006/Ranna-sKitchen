@@ -1,7 +1,27 @@
+# ============================================================
+# RTS Backend — Python Dependencies
+# Install: pip install -r requirements.txt
+# ============================================================
+
+# ── Web Framework ────────────────────────────────────────────
 fastapi==0.119.0
 uvicorn[standard]==0.38.0
+
+# ── Database ────────────────────────────────────────────────
 sqlalchemy==2.0.44
-pydantic==2.12.3
-sqlite-utils==3.36
-python-dotenv==1.0.0
 pymysql==1.1.0
+alembic==1.14.1
+
+# ── Data Validation ─────────────────────────────────────────
+pydantic==2.12.3
+
+
+# ── Auth: JWT + Password Hashing ────────────────────────────
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1                 # pinned — passlib 1.7.4 incompatible with bcrypt>=4.1
+
+
+
+# ── Environment ─────────────────────────────────────────────
+python-dotenv==1.0.0
