@@ -1,5 +1,5 @@
 from pydantic import BaseModel , ConfigDict, Field
-from datetime import datetime
+from datetime import datetime, date
 
 class ProjectBase(BaseModel):
     name: str
@@ -14,8 +14,7 @@ class ProjectResponse(ProjectBase):
     id: int
     created_at: datetime
 
-    class Config:
-        model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True)
 
 
 # register customer
@@ -50,6 +49,7 @@ class CustomerBase(BaseModel):
     cod_eligibility: str = "Yes"
     trust_score: int = 0
     account_status: str = "Active"
+    profile_pic_url: str | None = None
 
 class CustomerResponse(CustomerBase):
     id: int
@@ -61,10 +61,10 @@ class CustomerResponse(CustomerBase):
     cod_eligibility: str
     trust_score: int
     account_status: str
+    profile_pic_url: str | None = None
     created_at: datetime
 
-    class Config:
-        model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True)
 
 class CustomerUpdate(BaseModel):
     name: str | None = None
@@ -133,8 +133,7 @@ class DeliveryAreaResponse(DeliveryAreaBase):
     id: int
     created_at: datetime
 
-    class Config:
-        model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ServiceabilityCheckRequest(BaseModel):
@@ -146,5 +145,195 @@ class ServiceabilityCheckResponse(BaseModel):
     area_name: str | None = None
     delivery_charge: float | None = None
     estimated_delivery_time: int | None = None
+
+
+# category
+class CategoryBase(BaseModel):
+    name: str
+    description: str | None = None
+    is_active: bool = True
+
+class CategoryCreate(CategoryBase):
+    name: str
+    description: str | None = None
+    is_active: bool = True  
+
+class CategoryUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    is_active: bool | None = None
+
+class CategoryResponse(CategoryBase):
+    id: int
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# food item
+class FoodItemBase(BaseModel):
+    category_id: int
+    name: str
+    description: str | None = None
+    image_url: str | None = None
+    is_available: bool = True
+    is_veg: bool = True
+
+class FoodItemCreate(FoodItemBase):
+    category_id: int
+    name: str
+    description: str | None = None
+    image_url: str | None = None
+    is_available: bool = True
+    is_veg: bool = True
+
+class FoodItemUpdate(BaseModel):
+    category_id: int | None = None
+    name: str | None = None
+    description: str | None = None
+    image_url: str | None = None
+    is_available: bool | None = None
+    is_veg: bool | None = None
+
+class FoodItemResponse(FoodItemBase):
+    id: int
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# food package / menu variant
+class FoodPackageBase(BaseModel):
+    food_item_id: int
+    quantity_grams: int = Field(gt=0)
+    price: float = Field(gt=0)
+    is_available: bool = True
+
+class FoodPackageCreate(FoodPackageBase):
+    pass
+
+class FoodPackageUpdate(BaseModel):
+    quantity_grams: int | None = Field(default=None, gt=0)
+    price: float | None = Field(default=None, gt=0)
+    is_available: bool | None = None
+
+class FoodPackageResponse(FoodPackageBase):
+    id: int
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+# package as shown to customer, includes live stock
+class FoodPackageMenuResponse(FoodPackageResponse):
+    item_name: str
+    stock: int = 0
+
+    model_config = ConfigDict(from_attributes=True)
+
+class FoodItemMenuResponse(FoodItemBase):
+    id: int
+    created_at: datetime
+    packages: list[FoodPackageMenuResponse] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# daily production
+class DailyProductionBase(BaseModel):
+    food_item_id: int
+    total_quantity_grams: int = Field(gt=0)
+    production_date: date | None = None
+
+class DailyProductionCreate(DailyProductionBase):
+    pass
+
+class DailyProductionUpdate(BaseModel):
+    total_quantity_grams: int | None = Field(default=None, gt=0)
+    production_date: date | None = None
+
+class DailyProductionResponse(DailyProductionBase):
+    id: int
+    food_item_name: str | None = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# stock
+class StockAllocateRequest(BaseModel):
+    production_id: int
+    food_package_id: int
+    allocated_quantity_grams: int = Field(gt=0)
+
+class StockResponse(BaseModel):
+    id: int
+    production_id: int
+    food_package_id: int
+    allocated_quantity_grams: int
+    available_packages: int
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# order
+class OrderItemRequest(BaseModel):
+    food_package_id: int
+    quantity: int = Field(gt=0)
+
+class OrderCreateRequest(BaseModel):
+    address_id: int
+    payment_type: str = "COD"
+    items: list[OrderItemRequest] = Field(min_length=1)
+
+class OrderItemResponse(BaseModel):
+    id: int
+    order_id: int
+    food_package_id: int
+    item_name: str
+    quantity: int
+    unit_quantity_grams: int
+    price: float
+    total: float
+
+    model_config = ConfigDict(from_attributes=True)
+
+class OrderResponse(BaseModel):
+    id: int
+    customer_id: int
+    address_id: int
+    area_id: int
+    payment_type: str
+    payment_status: str
+    order_status: str
+    subtotal: float
+    delivery_charge: float
+    total_amount: float
+    created_at: datetime
+    items: list[OrderItemResponse] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+# wallet
+class WalletTransactionResponse(BaseModel):
+    id: int
+    customer_id: int
+    type: str
+    amount: float
+    reason: str | None = None
+    remaining_amount: float
+    expiry_date: datetime | None = None
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+class WalletCreditRequest(BaseModel):
+    amount: float = Field(gt=0)
+    reason: str | None = None
+
+class WalletResponse(BaseModel):
+    balance: float
+    transactions: list[WalletTransactionResponse]
 
   

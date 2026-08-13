@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime , Float, ForeignKey, Boolean
+from sqlalchemy import Column, Integer, String, Text, DateTime , Float, ForeignKey, Boolean, Date
 from datetime import datetime
 from app.database import Base
 from sqlalchemy.orm import relationship
@@ -41,11 +41,15 @@ class Customer(Base):
 
     account_status = Column(String(20), default="Active", nullable=False)
 
+    profile_pic_url = Column(String(255), nullable=True)
+
     created_at = Column(DateTime, default=datetime.utcnow)
 
     addresses = relationship("CustomerAddress", back_populates="customer", cascade="all, delete-orphan")
 
     orders = relationship("Order", back_populates="customer")
+
+    wallet_transactions = relationship("WalletTransaction", back_populates="customer", cascade="all, delete-orphan")
 
 
 class Order(Base):
@@ -87,6 +91,62 @@ class Order(Base):
     customer = relationship("Customer", back_populates="orders")
     address = relationship("CustomerAddress")
     area = relationship("DeliveryArea")
+
+    items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
+
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    order_id = Column(
+        Integer,
+        ForeignKey("orders.id"),
+        nullable=False,
+        index=True
+    )
+
+    food_package_id = Column(
+        Integer,
+        ForeignKey("food_packages.id"),
+        nullable=False,
+        index=True
+    )
+
+    item_name = Column(String(150), nullable=False)
+    quantity = Column(Integer, nullable=False, default=1)
+    unit_quantity_grams = Column(Integer, nullable=False, default=0)
+    price = Column(Float, nullable=False, default=0.0)
+    total = Column(Float, nullable=False, default=0.0)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    order = relationship("Order", back_populates="items")
+    food_package = relationship("FoodPackage")
+
+
+class WalletTransaction(Base):
+    __tablename__ = "wallet_transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    customer_id = Column(
+        Integer,
+        ForeignKey("customers.id"),
+        nullable=False,
+        index=True
+    )
+
+    type = Column(String(20), nullable=False)
+    amount = Column(Float, nullable=False, default=0.0)
+    reason = Column(String(255), nullable=True)
+    remaining_amount = Column(Float, nullable=False, default=0.0)
+    expiry_date = Column(DateTime, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    customer = relationship("Customer", back_populates="wallet_transactions")
 
 
 class DeliveryArea(Base):
@@ -142,3 +202,93 @@ class CustomerAddress(Base):
     customer = relationship("Customer", back_populates="addresses")
     area = relationship("DeliveryArea", back_populates="addresses")
 
+
+
+class Category(Base):
+    __tablename__ = "categories"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), nullable=False, unique=True, index=True)
+    description = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    is_active = Column(Boolean, default=True, nullable=False)
+
+    food_items = relationship("FoodItem", back_populates="category", cascade="all, delete-orphan")
+
+class FoodItem(Base):
+    __tablename__ = "food_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    category_id = Column(Integer, ForeignKey("categories.id"), nullable=False, index=True)
+    name = Column(String(100), nullable=False, unique=True, index=True)
+    description = Column(Text, nullable=True)
+    image_url = Column(String(255), nullable=True)
+    is_available = Column(Boolean, default=True, nullable=False)
+    is_veg = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    category = relationship("Category", back_populates="food_items")
+    packages = relationship("FoodPackage", back_populates="food_item", cascade="all, delete-orphan")
+    productions = relationship("DailyProduction", back_populates="food_item", cascade="all, delete-orphan")
+
+
+class FoodPackage(Base):
+    __tablename__ = "food_packages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    food_item_id = Column(
+        Integer,
+        ForeignKey("food_items.id"),
+        nullable=False,
+        index=True
+    )
+    quantity_grams = Column(Integer, nullable=False)
+    price = Column(Float, nullable=False)
+    is_available = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    food_item = relationship("FoodItem", back_populates="packages")
+
+
+class DailyProduction(Base):
+    __tablename__ = "daily_productions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    food_item_id = Column(
+        Integer,
+        ForeignKey("food_items.id"),
+        nullable=False,
+        index=True
+    )
+    total_quantity_grams = Column(Integer, nullable=False)
+    production_date = Column(Date, nullable=False, default=datetime.now)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    food_item = relationship("FoodItem", back_populates="productions")
+    stocks = relationship("Stock", back_populates="production", cascade="all, delete-orphan")
+
+
+class Stock(Base):
+    __tablename__ = "stocks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    production_id = Column(
+        Integer,
+        ForeignKey("daily_productions.id"),
+        nullable=False,
+        index=True
+    )
+    food_package_id = Column(
+        Integer,
+        ForeignKey("food_packages.id"),
+        nullable=False,
+        index=True
+    )
+    allocated_quantity_grams = Column(Integer, nullable=False)
+    available_packages = Column(Integer, nullable=False)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    production = relationship("DailyProduction", back_populates="stocks")
+    food_package = relationship("FoodPackage")
